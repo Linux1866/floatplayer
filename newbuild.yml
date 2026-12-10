@@ -1,0 +1,2358 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: yes | sdkmanager --licenses || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project
+        run: |
+          cat > settings.gradle.kts <<'EOF_0'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FloatPlayer"
+          include(":app")
+          EOF_0
+          cat > build.gradle.kts <<'EOF_1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_1
+          cat > gradle.properties <<'EOF_2'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=false
+          kotlin.code.style=official
+          EOF_2
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.floatplayer"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.floatplayer"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_3
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:label="FloatPlayer"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".FloatingService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating_media_controls" />
+                  </service>
+
+                  <service
+                      android:name=".NotifListener"
+                      android:exported="true"
+                      android:label="FloatPlayer"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF_4
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/colors.xml <<'EOF_5'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_bg">#9A004F</color>
+          </resources>
+          EOF_5
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_launcher_foreground.xml <<'EOF_6'
+          <?xml version="1.0" encoding="utf-8"?>
+          <inset xmlns:android="http://schemas.android.com/apk/res/android"
+              android:drawable="@drawable/ic_fg"
+              android:inset="12%" />
+          EOF_6
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF_7'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF_7
+          mkdir -p app/src/main/java/com/example/floatplayer
+          cat > app/src/main/java/com/example/floatplayer/NotifListener.kt <<'EOF_8'
+          package com.example.floatplayer
+
+          import android.service.notification.NotificationListenerService
+
+          // Пустой сервис: нужен только чтобы система дала доступ к медиа-сессиям других приложений.
+          class NotifListener : NotificationListenerService()
+          EOF_8
+          mkdir -p app/src/main/java/com/example/floatplayer
+          cat > app/src/main/java/com/example/floatplayer/MediaHub.kt <<'EOF_9'
+          package com.example.floatplayer
+
+          import android.content.ComponentName
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.media.MediaMetadata
+          import android.media.session.MediaController
+          import android.media.session.MediaSessionManager
+          import android.media.session.PlaybackState
+
+          /** Общий «мозг»: следит за тем, что играет в любых приложениях, и управляет им. */
+          object MediaHub {
+              var controller: MediaController? = null
+                  private set
+
+              var appVisible = false
+                  set(v) { field = v; fire() }
+
+              private var sessions: List<MediaController> = emptyList()
+              private val listeners = mutableListOf<() -> Unit>()
+              private var registered = false
+
+              private val callback = object : MediaController.Callback() {
+                  override fun onMetadataChanged(metadata: MediaMetadata?) = repick()
+                  override fun onPlaybackStateChanged(state: PlaybackState?) = repick()
+              }
+
+              fun addListener(l: () -> Unit) { listeners.add(l) }
+              fun removeListener(l: () -> Unit) { listeners.remove(l) }
+              private fun fire() { listeners.toList().forEach { it() } }
+
+              /** Безопасно вызывать много раз. Сработает, когда выдан доступ к уведомлениям. */
+              fun init(ctx: Context) {
+                  if (registered) return
+                  val app = ctx.applicationContext
+                  val cn = ComponentName(app, NotifListener::class.java)
+                  val msm = app.getSystemService(MediaSessionManager::class.java)
+                  try {
+                      msm.addOnActiveSessionsChangedListener({ pick(it) }, cn)
+                      pick(msm.getActiveSessions(cn))
+                      registered = true
+                  } catch (_: SecurityException) {
+                      // доступа ещё нет
+                  }
+              }
+
+              private fun pick(list: List<MediaController>?) {
+                  sessions.forEach { it.unregisterCallback(callback) }
+                  sessions = list ?: emptyList()
+                  sessions.forEach { it.registerCallback(callback) }
+                  repick()
+              }
+
+              private fun repick() {
+                  controller = sessions.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+                      ?: controller?.takeIf { c -> sessions.any { it.sessionToken == c.sessionToken } }
+                      ?: sessions.firstOrNull()
+                  fire()
+              }
+
+              val title: String? get() = controller?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+              val artist: String? get() = controller?.metadata?.let {
+                  it.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: it.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+              }
+              val art: Bitmap? get() = controller?.metadata?.let {
+                  it.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                      ?: it.getBitmap(MediaMetadata.METADATA_KEY_ART)
+                      ?: it.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+              }
+              val isPlaying: Boolean get() = controller?.playbackState?.state == PlaybackState.STATE_PLAYING
+
+              fun toggle() {
+                  val t = controller?.transportControls ?: return
+                  if (isPlaying) t.pause() else t.play()
+              }
+              fun next() { controller?.transportControls?.skipToNext() }
+              fun prev() { controller?.transportControls?.skipToPrevious() }
+          }
+          EOF_9
+          mkdir -p app/src/main/java/com/example/floatplayer
+          cat > app/src/main/java/com/example/floatplayer/Prefs.kt <<'EOF_10'
+          package com.example.floatplayer
+
+          import android.content.Context
+          import android.content.SharedPreferences
+
+          /** Раскладка островка: размеры (dp), масштаб кнопок и позиции 4 элементов (аватарка, вперёд, пауза, назад). */
+          class IslandCfg(
+              var w: Float = 64f,
+              var h: Float = 240f,
+              var scale: Float = 1f,
+              var pos: FloatArray = floatArrayOf(8f, 12f, 8f, 66f, 8f, 120f, 8f, 174f)
+          ) {
+              fun copy() = IslandCfg(w, h, scale, pos.copyOf())
+
+              fun encode(): String = (listOf(w, h, scale) + pos.toList()).joinToString(",")
+
+              companion object {
+                  fun decode(s: String?): IslandCfg {
+                      val def = IslandCfg()
+                      if (s.isNullOrBlank()) return def
+                      return try {
+                          val v = s.split(",").map { it.toFloat() }
+                          if (v.size != 11) def else IslandCfg(v[0], v[1], v[2], v.subList(3, 11).toFloatArray())
+                      } catch (e: Exception) {
+                          def
+                      }
+                  }
+              }
+          }
+
+          object Prefs {
+              private var sp: SharedPreferences? = null
+              private val listeners = mutableListOf<(String) -> Unit>()
+
+              fun init(ctx: Context) {
+                  if (sp == null) sp = ctx.applicationContext.getSharedPreferences("float", Context.MODE_PRIVATE)
+              }
+
+              fun addListener(l: (String) -> Unit) { listeners.add(l) }
+              fun removeListener(l: (String) -> Unit) { listeners.remove(l) }
+              private fun fire(key: String) { listeners.toList().forEach { it(key) } }
+
+              var islandEnabled: Boolean
+                  get() = sp?.getBoolean("enabled", true) ?: true
+                  set(v) { sp?.edit()?.putBoolean("enabled", v)?.apply(); fire("enabled") }
+
+              /** 0 = чёрная, 1 = белая, 2 = градиент */
+              var theme: Int
+                  get() = sp?.getInt("theme", 0) ?: 0
+                  set(v) { sp?.edit()?.putInt("theme", v)?.apply(); fire("theme") }
+
+              var cfg: IslandCfg
+                  get() = IslandCfg.decode(sp?.getString("cfg", null))
+                  set(v) { sp?.edit()?.putString("cfg", v.encode())?.apply(); fire("cfg") }
+
+              var islandX: Int
+                  get() = sp?.getInt("ix", -1) ?: -1
+                  set(v) { sp?.edit()?.putInt("ix", v)?.apply() }
+
+              var islandY: Int
+                  get() = sp?.getInt("iy", -1) ?: -1
+                  set(v) { sp?.edit()?.putInt("iy", v)?.apply() }
+          }
+          EOF_10
+          mkdir -p app/src/main/java/com/example/floatplayer
+          cat > app/src/main/java/com/example/floatplayer/Theme.kt <<'EOF_11'
+          package com.example.floatplayer
+
+          import android.animation.Animator
+          import android.animation.AnimatorListenerAdapter
+          import android.animation.ArgbEvaluator
+          import android.animation.ValueAnimator
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.LinearGradient
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.Shader
+          import android.view.View
+          import android.view.animation.AccelerateDecelerateInterpolator
+          import kotlin.math.hypot
+
+          class Palette(
+              val bg1: Int,
+              val bg2: Int,
+              val surface: Int,
+              val icon: Int,
+              val text: Int,
+              val text2: Int,
+              val trackOff: Int,
+              val trackOn: Int,
+              val light: Boolean
+          )
+
+          object Themes {
+              val list = listOf(
+                  // 0 — чёрная
+                  Palette(
+                      0xFF15151B.toInt(), 0xFF15151B.toInt(), 0xFF2A2A33.toInt(), 0xFFFFFFFF.toInt(),
+                      0xFFFFFFFF.toInt(), 0xFFA3A3B2.toInt(), 0xFF3C3C48.toInt(), 0xFF8E7CFF.toInt(), false
+                  ),
+                  // 1 — белая
+                  Palette(
+                      0xFFE2E2E9.toInt(), 0xFFE2E2E9.toInt(), 0xFFFFFFFF.toInt(), 0xFF24242C.toInt(),
+                      0xFF1B1B22.toInt(), 0xFF6B6B7A.toInt(), 0xFFC6C6D0.toInt(), 0xFF6B4EFF.toInt(), true
+                  ),
+                  // 2 — фиолетово-розовый градиент
+                  Palette(
+                      0xFF7B4FD1.toInt(), 0xFFF08BB8.toInt(), 0xFFFDF0FA.toInt(), 0xFF5B2C94.toInt(),
+                      0xFFFFFFFF.toInt(), 0xCCFFFFFF.toInt(), 0x66FFFFFF.toInt(), 0xFF4A1F85.toInt(), false
+                  )
+              )
+
+              private val ev = ArgbEvaluator()
+              private fun mix(a: Int, b: Int, t: Float): Int = ev.evaluate(t, a, b) as Int
+
+              fun blend(a: Palette, b: Palette, t: Float): Palette {
+                  if (t >= 1f) return b
+                  if (t <= 0f) return a
+                  return Palette(
+                      mix(a.bg1, b.bg1, t), mix(a.bg2, b.bg2, t), mix(a.surface, b.surface, t),
+                      mix(a.icon, b.icon, t), mix(a.text, b.text, t), mix(a.text2, b.text2, t),
+                      mix(a.trackOff, b.trackOff, t), mix(a.trackOn, b.trackOn, t), b.light
+                  )
+              }
+          }
+
+          /** Рисует фон темы; при смене новая тема «заливает» старую кругом от верхнего левого угла. */
+          class ThemeLayer {
+              var from: Palette = Themes.list[0]
+              var to: Palette = Themes.list[0]
+              var progress = 1f
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val clip = Path()
+
+              fun palette(): Palette = Themes.blend(from, to, progress)
+
+              fun draw(c: Canvas, w: Float, h: Float) {
+                  drawOne(c, from, w, h)
+                  if (progress < 1f) {
+                      val r = progress * hypot(w, h) * 1.05f
+                      clip.reset()
+                      clip.addCircle(0f, 0f, r, Path.Direction.CW)
+                      c.save()
+                      c.clipPath(clip)
+                      drawOne(c, to, w, h)
+                      c.restore()
+                  }
+              }
+
+              private fun drawOne(c: Canvas, p: Palette, w: Float, h: Float) {
+                  paint.shader = LinearGradient(0f, 0f, w, h, p.bg1, p.bg2, Shader.TileMode.CLAMP)
+                  c.drawRect(0f, 0f, w, h, paint)
+              }
+          }
+
+          class ThemeAnimator(private val onUpdate: () -> Unit) {
+              val layer = ThemeLayer()
+              private var anim: ValueAnimator? = null
+              private var index = -1
+
+              fun set(i: Int, animate: Boolean) {
+                  if (i == index) return
+                  val first = index == -1
+                  index = i
+                  anim?.cancel()
+                  val target = Themes.list[i.coerceIn(0, Themes.list.size - 1)]
+                  if (!animate || first) {
+                      layer.from = target
+                      layer.to = target
+                      layer.progress = 1f
+                      onUpdate()
+                      return
+                  }
+                  layer.from = layer.to
+                  layer.to = target
+                  layer.progress = 0f
+                  anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                      duration = 750
+                      interpolator = AccelerateDecelerateInterpolator()
+                      addUpdateListener {
+                          layer.progress = it.animatedValue as Float
+                          onUpdate()
+                      }
+                      addListener(object : AnimatorListenerAdapter() {
+                          override fun onAnimationEnd(animation: Animator) {
+                              layer.from = layer.to
+                              layer.progress = 1f
+                              onUpdate()
+                          }
+                      })
+                      start()
+                  }
+              }
+          }
+
+          class ThemeBgView(ctx: Context, private val layer: ThemeLayer) : View(ctx) {
+              override fun onDraw(canvas: Canvas) {
+                  layer.draw(canvas, width.toFloat(), height.toFloat())
+              }
+          }
+          EOF_11
+          mkdir -p app/src/main/java/com/example/floatplayer
+          cat > app/src/main/java/com/example/floatplayer/Views.kt <<'EOF_12'
+          package com.example.floatplayer
+
+          import android.animation.Animator
+          import android.animation.AnimatorListenerAdapter
+          import android.animation.ArgbEvaluator
+          import android.animation.ValueAnimator
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.LinearGradient
+          import android.graphics.Outline
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RectF
+          import android.graphics.Shader
+          import android.graphics.drawable.GradientDrawable
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewOutlineProvider
+          import android.view.animation.AccelerateDecelerateInterpolator
+          import android.view.animation.DecelerateInterpolator
+          import android.view.animation.OvershootInterpolator
+          import android.widget.ImageView
+          import android.widget.TextView
+          import kotlin.math.abs
+          import kotlin.math.min
+
+          /** Плавная смена текста: старый уезжает вверх и гаснет, новый поднимается снизу. */
+          fun TextView.setTextAnim(s: String) {
+              if (text.toString() == s) return
+              val dens = resources.displayMetrics.density
+              if (!isAttachedToWindow || !isLaidOut) {
+                  text = s
+                  return
+              }
+              animate().cancel()
+              animate().alpha(0f).translationY(-6f * dens).setDuration(130).withEndAction {
+                  text = s
+                  translationY = 6f * dens
+                  animate().alpha(1f).translationY(0f).setDuration(240).start()
+              }.start()
+          }
+
+          /** Вьюха с мягкой анимацией нажатия: вдавливается и пружинит обратно. */
+          open class PressView(ctx: Context) : View(ctx) {
+              protected val d: Float = ctx.resources.displayMetrics.density
+              protected var pressScale = 0.84f
+              protected var pressDepth = 3f
+
+              init {
+                  isClickable = true
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> press(true)
+                      MotionEvent.ACTION_UP -> {
+                          press(false)
+                          if (e.x >= 0f && e.x <= width && e.y >= 0f && e.y <= height) performClick()
+                      }
+                      MotionEvent.ACTION_CANCEL -> press(false)
+                  }
+                  return true
+              }
+
+              private fun press(down: Boolean) {
+                  animate().cancel()
+                  if (down) {
+                      animate().scaleX(pressScale).scaleY(pressScale).translationZ(-pressDepth * d)
+                          .setDuration(80).setInterpolator(DecelerateInterpolator()).start()
+                  } else {
+                      animate().scaleX(1f).scaleY(1f).translationZ(0f)
+                          .setDuration(340).setInterpolator(OvershootInterpolator(3f)).start()
+                  }
+              }
+
+              override fun performClick(): Boolean = super.performClick()
+          }
+
+          enum class Kind { PLAY, NEXT, PREV, EDIT, CHECK }
+
+          /** Круглая кнопка с нарисованной иконкой. PLAY плавно «перетекает» между play и pause. */
+          class IconButton(ctx: Context, var kind: Kind) : PressView(ctx) {
+              private var surface = 0xFF2A2A33.toInt()
+              private var iconColor = Color.WHITE
+              private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val ip = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  strokeJoin = Paint.Join.ROUND
+                  strokeCap = Paint.Cap.ROUND
+              }
+              private val path = Path()
+
+              private var morph = 1f          // 0 = пауза, 1 = play
+              private var lastTarget = -1f
+              private var morphAnim: ValueAnimator? = null
+
+              private var scrollT = 0f
+              private var scrollRunning = false
+              private var queued = false
+
+              private val pauseL = floatArrayOf(6f, 5f, 10f, 5f, 10f, 19f, 6f, 19f)
+              private val playL = floatArrayOf(7f, 4f, 13f, 8f, 13f, 16f, 7f, 20f)
+              private val pauseR = floatArrayOf(14f, 5f, 18f, 5f, 18f, 19f, 14f, 19f)
+              private val playR = floatArrayOf(13f, 8f, 19f, 12f, 19f, 12f, 13f, 16f)
+
+              init {
+                  elevation = 6f * d
+                  outlineProvider = object : ViewOutlineProvider() {
+                      override fun getOutline(v: View, o: Outline) {
+                          o.setOval(0, 0, v.width, v.height)
+                          o.alpha = 1f
+                      }
+                  }
+              }
+
+              fun setColors(surfaceColor: Int, icon: Int) {
+                  surface = surfaceColor
+                  iconColor = icon
+                  invalidate()
+              }
+
+              fun setKind(k: Kind) {
+                  if (k == kind) return
+                  animate().cancel()
+                  animate().scaleX(0f).scaleY(0f).setDuration(110).withEndAction {
+                      kind = k
+                      invalidate()
+                      animate().scaleX(1f).scaleY(1f).setDuration(260)
+                          .setInterpolator(OvershootInterpolator(2.5f)).start()
+                  }.start()
+              }
+
+              fun setPlaying(playing: Boolean, animate: Boolean = true) {
+                  val target = if (playing) 0f else 1f
+                  if (target == lastTarget) return
+                  val first = lastTarget < 0f
+                  lastTarget = target
+                  morphAnim?.cancel()
+                  if (first || !animate) {
+                      morph = target
+                      invalidate()
+                      return
+                  }
+                  morphAnim = ValueAnimator.ofFloat(morph, target).apply {
+                      duration = 340
+                      interpolator = AccelerateDecelerateInterpolator()
+                      addUpdateListener {
+                          morph = it.animatedValue as Float
+                          invalidate()
+                      }
+                      start()
+                  }
+              }
+
+              override fun performClick(): Boolean {
+                  if (kind == Kind.NEXT || kind == Kind.PREV) runScroll()
+                  return super.performClick()
+              }
+
+              /** Медленная приятная «прокрутка» стрелок. */
+              private fun runScroll() {
+                  if (scrollRunning) {
+                      queued = true
+                      return
+                  }
+                  scrollRunning = true
+                  ValueAnimator.ofFloat(0f, 1f).apply {
+                      duration = 720
+                      interpolator = AccelerateDecelerateInterpolator()
+                      addUpdateListener {
+                          scrollT = it.animatedValue as Float
+                          invalidate()
+                      }
+                      addListener(object : AnimatorListenerAdapter() {
+                          override fun onAnimationEnd(animation: Animator) {
+                              scrollT = 0f
+                              scrollRunning = false
+                              invalidate()
+                              if (queued) {
+                                  queued = false
+                                  runScroll()
+                              }
+                          }
+                      })
+                      start()
+                  }
+              }
+
+              private fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
+
+              private fun poly(a: FloatArray, b: FloatArray, t: Float) {
+                  path.moveTo(lerp(a[0], b[0], t), lerp(a[1], b[1], t))
+                  var i = 2
+                  while (i < 8) {
+                      path.lineTo(lerp(a[i], b[i], t), lerp(a[i + 1], b[i + 1], t))
+                      i += 2
+                  }
+                  path.close()
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val cx = w / 2f
+                  val cy = h / 2f
+                  fill.color = surface
+                  canvas.drawCircle(cx, cy, min(w, h) / 2f, fill)
+
+                  val s = (w * 0.5f) / 24f
+                  canvas.save()
+                  canvas.translate(cx - 12f * s, cy - 12f * s)
+                  canvas.scale(s, s)
+                  ip.color = iconColor
+
+                  when (kind) {
+                      Kind.PLAY -> {
+                          ip.style = Paint.Style.FILL_AND_STROKE
+                          ip.strokeWidth = 1.4f
+                          path.reset()
+                          poly(pauseL, playL, morph)
+                          poly(pauseR, playR, morph)
+                          canvas.drawPath(path, ip)
+                      }
+                      Kind.NEXT, Kind.PREV -> {
+                          ip.style = Paint.Style.FILL_AND_STROKE
+                          ip.strokeWidth = 1.4f
+                          if (kind == Kind.PREV) {
+                              canvas.translate(24f, 0f)
+                              canvas.scale(-1f, 1f)
+                          }
+                          for (k in -1..2) {
+                              val x = 3.5f + 9f * (k + scrollT)
+                              val c = x + 4f
+                              val a = ((12f - abs(c - 12f)) / 7.5f).coerceIn(0f, 1f)
+                              if (a <= 0f) continue
+                              ip.color = iconColor
+                              ip.alpha = (a * Color.alpha(iconColor)).toInt()
+                              path.reset()
+                              path.moveTo(x, 6f)
+                              path.lineTo(x, 18f)
+                              path.lineTo(x + 8f, 12f)
+                              path.close()
+                              canvas.drawPath(path, ip)
+                          }
+                      }
+                      Kind.EDIT -> {
+                          ip.style = Paint.Style.FILL_AND_STROKE
+                          ip.strokeWidth = 1f
+                          path.reset()
+                          path.moveTo(3f, 17.25f)
+                          path.lineTo(3f, 21f)
+                          path.lineTo(6.75f, 21f)
+                          path.lineTo(17.81f, 9.94f)
+                          path.lineTo(14.06f, 6.19f)
+                          path.close()
+                          canvas.drawPath(path, ip)
+                          path.reset()
+                          path.moveTo(15.2f, 5.05f)
+                          path.lineTo(17.2f, 3.05f)
+                          path.lineTo(20.95f, 6.8f)
+                          path.lineTo(18.95f, 8.8f)
+                          path.close()
+                          canvas.drawPath(path, ip)
+                      }
+                      Kind.CHECK -> {
+                          ip.style = Paint.Style.STROKE
+                          ip.strokeWidth = 2.6f
+                          path.reset()
+                          path.moveTo(5f, 12.5f)
+                          path.lineTo(10f, 17.5f)
+                          path.lineTo(19f, 7f)
+                          canvas.drawPath(path, ip)
+                      }
+                  }
+                  canvas.restore()
+              }
+          }
+
+          /** Аватарка песни: круглая (в островке) или со скруглёнными углами (в приложении). */
+          class ArtView(ctx: Context, private val circle: Boolean, private val radiusDp: Float = 26f) : ImageView(ctx) {
+              private val dens = ctx.resources.displayMetrics.density
+              private var key: String? = null
+              private var hasBm = false
+              private val notePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+
+              init {
+                  scaleType = ImageView.ScaleType.CENTER_CROP
+                  elevation = 7f * dens
+                  outlineProvider = object : ViewOutlineProvider() {
+                      override fun getOutline(v: View, o: Outline) {
+                          if (circle) o.setOval(0, 0, v.width, v.height)
+                          else o.setRoundRect(0, 0, v.width, v.height, radiusDp * dens)
+                          o.alpha = 1f
+                      }
+                  }
+                  clipToOutline = true
+              }
+
+              fun setSurface(color: Int) {
+                  setBackgroundColor(color)
+              }
+
+              fun setNoteColor(color: Int) {
+                  notePaint.color = (color and 0x00FFFFFF) or 0x66000000
+                  invalidate()
+              }
+
+              /** Меняет обложку с плавным затуханием, только если песня реально сменилась. */
+              fun setArt(bm: Bitmap?, newKey: String?) {
+                  if (newKey == key && (bm != null) == hasBm) return
+                  key = newKey
+                  hasBm = bm != null
+                  if (!isAttachedToWindow || !isLaidOut) {
+                      setImageBitmap(bm)
+                      return
+                  }
+                  animate().cancel()
+                  animate().alpha(0f).scaleX(0.94f).scaleY(0.94f).setDuration(140).withEndAction {
+                      setImageBitmap(bm)
+                      animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(280).start()
+                  }.start()
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  if (drawable == null) {
+                      notePaint.textSize = height * 0.5f
+                      val y = height / 2f - (notePaint.ascent() + notePaint.descent()) / 2f
+                      canvas.drawText("\u266A", width / 2f, y, notePaint)
+                  }
+              }
+          }
+
+          /** Ползунок включения/выключения островка. */
+          class ToggleView(ctx: Context) : PressView(ctx) {
+              var onChange: ((Boolean) -> Unit)? = null
+              private var checked = false
+              private var p = 0f
+              private var anim: ValueAnimator? = null
+              private var offColor = 0xFF3C3C48.toInt()
+              private var onColor = 0xFF8E7CFF.toInt()
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val ev = ArgbEvaluator()
+              private val rect = RectF()
+
+              init {
+                  pressScale = 0.94f
+                  pressDepth = 0f
+                  setOnClickListener {
+                      setChecked(!checked, true)
+                      onChange?.invoke(checked)
+                  }
+              }
+
+              override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                  setMeasuredDimension((52f * d).toInt(), (30f * d).toInt())
+              }
+
+              fun setColors(off: Int, on: Int) {
+                  offColor = off
+                  onColor = on
+                  invalidate()
+              }
+
+              fun setChecked(v: Boolean, animate: Boolean) {
+                  checked = v
+                  anim?.cancel()
+                  val target = if (v) 1f else 0f
+                  if (!animate) {
+                      p = target
+                      invalidate()
+                      return
+                  }
+                  anim = ValueAnimator.ofFloat(p, target).apply {
+                      duration = 280
+                      interpolator = OvershootInterpolator(1.4f)
+                      addUpdateListener {
+                          p = it.animatedValue as Float
+                          invalidate()
+                      }
+                      start()
+                  }
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val t = p.coerceIn(0f, 1f)
+                  paint.color = ev.evaluate(t, offColor, onColor) as Int
+                  rect.set(0f, 0f, w, h)
+                  canvas.drawRoundRect(rect, h / 2f, h / 2f, paint)
+                  val r = h / 2f - 3.5f * d
+                  val cx = (h / 2f) + (w - h) * p
+                  paint.color = 0x33000000
+                  canvas.drawCircle(cx, h / 2f + 1.2f * d, r, paint)
+                  paint.color = Color.WHITE
+                  canvas.drawCircle(cx, h / 2f, r, paint)
+              }
+          }
+
+          /** Кружок переключения темы: показывает цвет СЛЕДУЮЩЕЙ темы. */
+          class ThemeDot(ctx: Context) : PressView(ctx) {
+              private var idx = 1
+              private var k = 1f
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = 1.5f * d
+                  color = 0x66909098
+              }
+
+              init {
+                  elevation = 4f * d
+                  outlineProvider = object : ViewOutlineProvider() {
+                      override fun getOutline(v: View, o: Outline) {
+                          o.setOval(0, 0, v.width, v.height)
+                          o.alpha = 1f
+                      }
+                  }
+              }
+
+              override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                  val s = (34f * d).toInt()
+                  setMeasuredDimension(s, s)
+              }
+
+              fun setNext(i: Int, animate: Boolean) {
+                  if (!animate) {
+                      idx = i
+                      k = 1f
+                      invalidate()
+                      return
+                  }
+                  if (i == idx) return
+                  ValueAnimator.ofFloat(k, 0f).apply {
+                      duration = 130
+                      addUpdateListener {
+                          k = it.animatedValue as Float
+                          invalidate()
+                      }
+                      addListener(object : AnimatorListenerAdapter() {
+                          override fun onAnimationEnd(animation: Animator) {
+                              idx = i
+                              ValueAnimator.ofFloat(0f, 1f).apply {
+                                  duration = 340
+                                  interpolator = OvershootInterpolator(2.5f)
+                                  addUpdateListener {
+                                      k = it.animatedValue as Float
+                                      invalidate()
+                                  }
+                                  start()
+                              }
+                          }
+                      })
+                      start()
+                  }
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val r = (min(w, h) / 2f - 2f * d) * k
+                  val pal = Themes.list[idx.coerceIn(0, Themes.list.size - 1)]
+                  paint.shader = LinearGradient(0f, 0f, w, h, pal.bg1, pal.bg2, Shader.TileMode.CLAMP)
+                  canvas.drawCircle(w / 2f, h / 2f, r, paint)
+                  canvas.drawCircle(w / 2f, h / 2f, r, ring)
+              }
+          }
+
+          /** Таблетка-кнопка с текстом. */
+          class PillButton(ctx: Context, label: String, private val action: () -> Unit) : TextView(ctx) {
+              private val dens = ctx.resources.displayMetrics.density
+              private val bg = GradientDrawable().apply { cornerRadius = 100f * dens }
+
+              init {
+                  text = label
+                  gravity = Gravity.CENTER
+                  textSize = 15f
+                  setPadding((22f * dens).toInt(), (13f * dens).toInt(), (22f * dens).toInt(), (13f * dens).toInt())
+                  background = bg
+                  elevation = 5f * dens
+                  outlineProvider = ViewOutlineProvider.BACKGROUND
+                  isClickable = true
+                  setOnClickListener { action() }
+              }
+
+              fun setColors(surface: Int, textColor: Int) {
+                  bg.setColor(surface)
+                  setTextColor(textColor)
+              }
+
+              override fun onTouchEvent(event: MotionEvent): Boolean {
+                  when (event.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          animate().cancel()
+                          animate().scaleX(0.95f).scaleY(0.95f).translationZ(-2f * dens)
+                              .setDuration(80).setInterpolator(DecelerateInterpolator()).start()
+                      }
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                          animate().cancel()
+                          animate().scaleX(1f).scaleY(1f).translationZ(0f)
+                              .setDuration(320).setInterpolator(OvershootInterpolator(3f)).start()
+                      }
+                  }
+                  return super.onTouchEvent(event)
+              }
+          }
+          EOF_12
+          mkdir -p app/src/main/java/com/example/floatplayer
+          cat > app/src/main/java/com/example/floatplayer/IslandView.kt <<'EOF_13'
+          package com.example.floatplayer
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.DashPathEffect
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RectF
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewConfiguration
+          import android.view.animation.OvershootInterpolator
+          import android.widget.FrameLayout
+          import kotlin.math.hypot
+          import kotlin.math.max
+          import kotlin.math.min
+
+          /**
+           * Овальный островок: аватарка + вперёд / пауза / назад.
+           * editable = false — плавающая панель (таскается целиком);
+           * editable = true  — режим редактора (таскаются элементы, уголок меняет размер).
+           */
+          class IslandView(ctx: Context, private val editable: Boolean) : FrameLayout(ctx) {
+
+              companion object {
+                  const val BASE = 48f
+                  const val MIN = 44f
+              }
+
+              private val dens = ctx.resources.displayMetrics.density
+
+              val art = ArtView(ctx, true)
+              val next = IconButton(ctx, Kind.NEXT)
+              val play = IconButton(ctx, Kind.PLAY)
+              val prev = IconButton(ctx, Kind.PREV)
+              private val parts: List<View> = listOf(art, next, play, prev)
+
+              var cfg: IslandCfg = Prefs.cfg
+              var maxWpx = Int.MAX_VALUE
+              var maxHpx = Int.MAX_VALUE
+              var onMoveBy: ((Float, Float) -> Unit)? = null
+              var onMoveEnd: (() -> Unit)? = null
+
+              private val themeAnim = ThemeAnimator { applyPalette() }
+              private val clip = Path()
+              private val rect = RectF()
+              private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = 1.5f * dens
+                  pathEffect = DashPathEffect(floatArrayOf(6f * dens, 5f * dens), 0f)
+              }
+              private val handle = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  color = Color.WHITE
+                  strokeWidth = 2f * dens
+                  strokeCap = Paint.Cap.ROUND
+              }
+
+              private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
+              private var lx = 0f
+              private var ly = 0f
+              private var dragging = false
+              private var mode = 0      // 0 — ничего, 1 — размер, 2 — элемент
+              private var target = -1
+
+              private val mediaL: () -> Unit = { refreshMedia(true) }
+              private val prefL: (String) -> Unit = { k ->
+                  if (k == "theme") themeAnim.set(Prefs.theme, true)
+              }
+
+              init {
+                  setWillNotDraw(false)
+                  clipChildren = false
+                  clipToPadding = false
+                  parts.forEach { addView(it) }
+                  next.setOnClickListener { MediaHub.next() }
+                  play.setOnClickListener { MediaHub.toggle() }
+                  prev.setOnClickListener { MediaHub.prev() }
+              }
+
+              // ---------- жизненный цикл ----------
+
+              override fun onAttachedToWindow() {
+                  super.onAttachedToWindow()
+                  Prefs.addListener(prefL)
+                  MediaHub.addListener(mediaL)
+                  themeAnim.set(Prefs.theme, false)
+                  refreshMedia(false)
+              }
+
+              override fun onDetachedFromWindow() {
+                  Prefs.removeListener(prefL)
+                  MediaHub.removeListener(mediaL)
+                  super.onDetachedFromWindow()
+              }
+
+              private fun refreshMedia(animate: Boolean) {
+                  art.setArt(MediaHub.art, "${MediaHub.title}|${MediaHub.artist}")
+                  play.setPlaying(MediaHub.isPlaying, animate)
+              }
+
+              private fun applyPalette() {
+                  val p = themeAnim.layer.palette()
+                  art.setSurface(p.surface)
+                  art.setNoteColor(p.icon)
+                  next.setColors(p.surface, p.icon)
+                  play.setColors(p.surface, p.icon)
+                  prev.setColors(p.surface, p.icon)
+                  invalidate()
+              }
+
+              // ---------- настройки из редактора ----------
+
+              fun reload() {
+                  cfg = Prefs.cfg
+                  requestLayout()
+                  invalidate()
+              }
+
+              fun setScale(s: Float) {
+                  cfg.scale = s.coerceIn(0.6f, 1.6f)
+                  requestLayout()
+                  invalidate()
+              }
+
+              fun commit() {
+                  val sdp = BASE * cfg.scale
+                  for (i in 0..3) {
+                      cfg.pos[2 * i] = cfg.pos[2 * i].coerceIn(0f, max(0f, cfg.w - sdp))
+                      cfg.pos[2 * i + 1] = cfg.pos[2 * i + 1].coerceIn(0f, max(0f, cfg.h - sdp))
+                  }
+                  Prefs.cfg = cfg.copy()
+                  requestLayout()
+              }
+
+              // ---------- размеры и раскладка ----------
+
+              override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                  val w = min((cfg.w * dens).toInt(), maxWpx)
+                  val h = min((cfg.h * dens).toInt(), maxHpx)
+                  val s = (BASE * cfg.scale * dens).toInt()
+                  val spec = MeasureSpec.makeMeasureSpec(s, MeasureSpec.EXACTLY)
+                  parts.forEach { it.measure(spec, spec) }
+                  setMeasuredDimension(w, h)
+              }
+
+              override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+                  val w = r - l
+                  val h = b - t
+                  parts.forEachIndexed { i, v ->
+                      val s = v.measuredWidth
+                      val x = (cfg.pos[2 * i] * dens).toInt().coerceIn(0, max(0, w - s))
+                      val y = (cfg.pos[2 * i + 1] * dens).toInt().coerceIn(0, max(0, h - s))
+                      v.layout(x, y, x + s, y + s)
+                  }
+              }
+
+              // ---------- рисование ----------
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val r = min(w, h) / 2f
+                  clip.reset()
+                  clip.addRoundRect(0f, 0f, w, h, r, r, Path.Direction.CW)
+                  canvas.save()
+                  canvas.clipPath(clip)
+                  themeAnim.layer.draw(canvas, w, h)
+                  canvas.restore()
+              }
+
+              override fun dispatchDraw(canvas: Canvas) {
+                  super.dispatchDraw(canvas)
+                  if (!editable) return
+                  val p = themeAnim.layer.palette()
+                  edge.color = p.icon
+                  edge.alpha = 150
+                  for (v in parts) {
+                      rect.set(v.left - 4f * dens, v.top - 4f * dens, v.right + 4f * dens, v.bottom + 4f * dens)
+                      canvas.drawRoundRect(rect, 14f * dens, 14f * dens, edge)
+                  }
+                  val hx = width - 13f * dens
+                  val hy = height - 13f * dens
+                  handle.color = p.trackOn
+                  canvas.drawCircle(hx, hy, 11f * dens, handle)
+                  val a = 4f * dens
+                  canvas.drawLine(hx - a, hy + a, hx + a, hy - a, line)
+                  canvas.drawLine(hx + a, hy - a, hx + 0.5f * dens, hy - a, line)
+                  canvas.drawLine(hx + a, hy - a, hx + a, hy - 0.5f * dens, line)
+                  canvas.drawLine(hx - a, hy + a, hx - 0.5f * dens, hy + a, line)
+                  canvas.drawLine(hx - a, hy + a, hx - a, hy + 0.5f * dens, line)
+              }
+
+              // ---------- касания ----------
+
+              override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+                  if (editable) return true
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          lx = e.rawX
+                          ly = e.rawY
+                          dragging = false
+                      }
+                      MotionEvent.ACTION_MOVE ->
+                          if (!dragging && hypot(e.rawX - lx, e.rawY - ly) > slop) dragging = true
+                  }
+                  return dragging
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  return if (editable) editTouch(e) else dragTouch(e)
+              }
+
+              private fun dragTouch(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          lx = e.rawX
+                          ly = e.rawY
+                      }
+                      MotionEvent.ACTION_MOVE -> if (dragging) {
+                          onMoveBy?.invoke(e.rawX - lx, e.rawY - ly)
+                          lx = e.rawX
+                          ly = e.rawY
+                      }
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (dragging) {
+                          dragging = false
+                          onMoveEnd?.invoke()
+                      }
+                  }
+                  return true
+              }
+
+              private fun editTouch(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          lx = e.rawX
+                          ly = e.rawY
+                          mode = 0
+                          target = -1
+                          val hx = width - 13f * dens
+                          val hy = height - 13f * dens
+                          if (Math.abs(e.x - hx) < 22f * dens && Math.abs(e.y - hy) < 22f * dens) {
+                              mode = 1
+                          } else {
+                              for (i in 3 downTo 0) {
+                                  val v = parts[i]
+                                  if (e.x >= v.left && e.x <= v.right && e.y >= v.top && e.y <= v.bottom) {
+                                      target = i
+                                      mode = 2
+                                      break
+                                  }
+                              }
+                              if (mode == 2) {
+                                  parts[target].animate().cancel()
+                                  parts[target].animate().scaleX(1.12f).scaleY(1.12f).translationZ(6f * dens)
+                                      .setDuration(120).start()
+                              }
+                          }
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          val dx = (e.rawX - lx) / dens
+                          val dy = (e.rawY - ly) / dens
+                          lx = e.rawX
+                          ly = e.rawY
+                          if (mode == 1) {
+                              val maxW = if (maxWpx == Int.MAX_VALUE) 400f else maxWpx / dens
+                              val maxH = if (maxHpx == Int.MAX_VALUE) 700f else maxHpx / dens
+                              cfg.w = (cfg.w + dx).coerceIn(MIN, max(MIN, maxW))
+                              cfg.h = (cfg.h + dy).coerceIn(MIN, max(MIN, maxH))
+                              requestLayout()
+                              invalidate()
+                          } else if (mode == 2 && target >= 0) {
+                              val sdp = BASE * cfg.scale
+                              cfg.pos[2 * target] = (cfg.pos[2 * target] + dx).coerceIn(0f, max(0f, cfg.w - sdp))
+                              cfg.pos[2 * target + 1] = (cfg.pos[2 * target + 1] + dy).coerceIn(0f, max(0f, cfg.h - sdp))
+                              requestLayout()
+                              invalidate()
+                          }
+                      }
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                          if (mode == 2 && target >= 0) {
+                              parts[target].animate().cancel()
+                              parts[target].animate().scaleX(1f).scaleY(1f).translationZ(0f)
+                                  .setDuration(320).setInterpolator(OvershootInterpolator(3f)).start()
+                          }
+                          if (mode != 0) commit()
+                          mode = 0
+                          target = -1
+                      }
+                  }
+                  return true
+              }
+          }
+          EOF_13
+          mkdir -p app/src/main/java/com/example/floatplayer
+          cat > app/src/main/java/com/example/floatplayer/FloatingService.kt <<'EOF_14'
+          package com.example.floatplayer
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
+          import android.os.Build
+          import android.os.IBinder
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.WindowManager
+
+          /** Держит плавающий островок поверх всех окон, пока приложение свёрнуто. */
+          class FloatingService : Service() {
+
+              private lateinit var wm: WindowManager
+              private var island: IslandView? = null
+
+              private val mediaL: () -> Unit = { refresh() }
+              private val prefL: (String) -> Unit = { k ->
+                  when (k) {
+                      "enabled" -> refresh()
+                      "cfg" -> rebuild()
+                      else -> {}
+                  }
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  Prefs.init(this)
+                  startAsForeground()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  MediaHub.init(this)
+                  MediaHub.addListener(mediaL)
+                  Prefs.addListener(prefL)
+                  refresh()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  MediaHub.init(this)
+                  refresh()
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  MediaHub.removeListener(mediaL)
+                  Prefs.removeListener(prefL)
+                  hide()
+                  super.onDestroy()
+              }
+
+              private fun startAsForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("float", "Плавающая панель", NotificationManager.IMPORTANCE_MIN)
+                  )
+                  val n = Notification.Builder(this, "float")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentTitle("Плавающая панель активна")
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(1, n)
+                  }
+              }
+
+              private fun refresh() {
+                  val show = Prefs.islandEnabled &&
+                          !MediaHub.appVisible &&
+                          MediaHub.controller != null &&
+                          Settings.canDrawOverlays(this)
+                  if (show) {
+                      if (island == null) build()
+                  } else {
+                      hide()
+                  }
+              }
+
+              private fun rebuild() {
+                  if (island != null) {
+                      hide()
+                      refresh()
+                  }
+              }
+
+              private fun build() {
+                  val dm = resources.displayMetrics
+                  val d = dm.density
+
+                  val view = IslandView(this, false)
+                  view.maxWpx = dm.widthPixels - (16f * d).toInt()
+                  view.maxHpx = dm.heightPixels - (16f * d).toInt()
+
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = if (Prefs.islandX >= 0) Prefs.islandX else (8f * d).toInt()
+                      y = if (Prefs.islandY >= 0) Prefs.islandY else (200f * d).toInt()
+                  }
+
+                  view.onMoveBy = { dx, dy ->
+                      lp.x = (lp.x + dx.toInt()).coerceIn(0, maxOf(0, dm.widthPixels - view.width))
+                      lp.y = (lp.y + dy.toInt()).coerceIn(0, maxOf(0, dm.heightPixels - view.height))
+                      try { wm.updateViewLayout(view, lp) } catch (e: Exception) { }
+                  }
+                  view.onMoveEnd = {
+                      Prefs.islandX = lp.x
+                      Prefs.islandY = lp.y
+                  }
+
+                  try {
+                      wm.addView(view, lp)
+                      island = view
+                  } catch (e: Exception) {
+                      island = null
+                  }
+              }
+
+              private fun hide() {
+                  island?.let {
+                      try { wm.removeView(it) } catch (e: Exception) { }
+                  }
+                  island = null
+              }
+          }
+          EOF_14
+          mkdir -p app/src/main/java/com/example/floatplayer
+          cat > app/src/main/java/com/example/floatplayer/MainActivity.kt <<'EOF_15'
+          package com.example.floatplayer
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.res.ColorStateList
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import kotlin.math.min
+
+          class MainActivity : Activity() {
+
+              private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+              private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+              private var dens = 1f
+              private fun dp(v: Float) = (v * dens).toInt()
+
+              private lateinit var themeAnim: ThemeAnimator
+              private lateinit var bg: ThemeBgView
+              private lateinit var dot: ThemeDot
+              private lateinit var toggle: ToggleView
+              private lateinit var editBtn: IconButton
+
+              private lateinit var playerPane: LinearLayout
+              private lateinit var editorPane: LinearLayout
+              private lateinit var stage: FrameLayout
+
+              private lateinit var bigArt: ArtView
+              private lateinit var title: TextView
+              private lateinit var artist: TextView
+              private lateinit var prevBtn: IconButton
+              private lateinit var playBtn: IconButton
+              private lateinit var nextBtn: IconButton
+              private lateinit var hint: TextView
+              private lateinit var btnNotif: PillButton
+              private lateinit var btnOverlay: PillButton
+
+              private lateinit var editTitle: TextView
+              private lateinit var editHint: TextView
+              private lateinit var sizeLabel: TextView
+              private lateinit var seek: SeekBar
+              private lateinit var btnReset: PillButton
+              private lateinit var btnDone: PillButton
+
+              private var island: IslandView? = null
+              private var editing = false
+
+              private val mediaL: () -> Unit = { render() }
+              private val prefL: (String) -> Unit = { k ->
+                  if (k == "theme") onThemeChanged()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Prefs.init(this)
+                  dens = resources.displayMetrics.density
+                  buildUi()
+
+                  themeAnim.set(Prefs.theme, false)
+                  dot.setNext((Prefs.theme + 1) % 3, false)
+                  applyBars(Prefs.theme)
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+                  startForegroundService(Intent(this, FloatingService::class.java))
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  Prefs.addListener(prefL)
+                  MediaHub.addListener(mediaL)
+                  MediaHub.appVisible = true
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  MediaHub.init(this)
+                  render()
+              }
+
+              override fun onStop() {
+                  Prefs.removeListener(prefL)
+                  MediaHub.removeListener(mediaL)
+                  MediaHub.appVisible = false
+                  super.onStop()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (editing) setEditing(false) else super.onBackPressed()
+              }
+
+              // ---------- интерфейс ----------
+
+              private fun sysDim(name: String): Int {
+                  val id = resources.getIdentifier(name, "dimen", "android")
+                  return if (id > 0) resources.getDimensionPixelSize(id) else 0
+              }
+
+              private fun buildUi() {
+                  val dm = resources.displayMetrics
+                  themeAnim = ThemeAnimator { applyPalette() }
+                  bg = ThemeBgView(this, themeAnim.layer)
+
+                  val root = FrameLayout(this)
+                  root.clipChildren = false
+                  root.addView(bg, FrameLayout.LayoutParams(MATCH, MATCH))
+
+                  val content = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      clipChildren = false
+                      clipToPadding = false
+                      setPadding(0, sysDim("status_bar_height") + dp(8f), 0, sysDim("navigation_bar_height") + dp(12f))
+                  }
+                  root.addView(content, FrameLayout.LayoutParams(MATCH, MATCH))
+
+                  // --- верхняя панель: тема, ползунок, карандаш ---
+                  val top = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      clipChildren = false
+                      setPadding(dp(20f), dp(8f), dp(20f), dp(8f))
+                  }
+                  dot = ThemeDot(this)
+                  dot.setOnClickListener { Prefs.theme = (Prefs.theme + 1) % 3 }
+                  top.addView(dot, LinearLayout.LayoutParams(dp(34f), dp(34f)))
+
+                  toggle = ToggleView(this)
+                  toggle.setChecked(Prefs.islandEnabled, false)
+                  toggle.onChange = { Prefs.islandEnabled = it }
+                  top.addView(toggle, LinearLayout.LayoutParams(dp(52f), dp(30f)).apply { marginStart = dp(18f) })
+
+                  editBtn = IconButton(this, Kind.EDIT)
+                  editBtn.setOnClickListener { setEditing(!editing) }
+                  top.addView(editBtn, LinearLayout.LayoutParams(dp(40f), dp(40f)).apply { marginStart = dp(14f) })
+                  content.addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  val panes = FrameLayout(this)
+                  panes.clipChildren = false
+                  content.addView(panes, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+                  // --- плеер ---
+                  playerPane = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      clipChildren = false
+                  }
+                  panes.addView(playerPane, FrameLayout.LayoutParams(MATCH, MATCH))
+
+                  val artSize = min(min(dm.widthPixels * 0.78f, dm.heightPixels * 0.36f), dp(340f).toFloat()).toInt()
+                  bigArt = ArtView(this, false, 28f)
+                  playerPane.addView(bigArt, LinearLayout.LayoutParams(artSize, artSize))
+
+                  title = TextView(this).apply {
+                      textSize = 24f
+                      gravity = Gravity.CENTER
+                      maxLines = 2
+                      setTypeface(typeface, android.graphics.Typeface.BOLD)
+                      setPadding(dp(28f), 0, dp(28f), 0)
+                  }
+                  playerPane.addView(title, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(26f) })
+
+                  artist = TextView(this).apply {
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      setPadding(dp(28f), 0, dp(28f), 0)
+                  }
+                  playerPane.addView(artist, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(4f) })
+
+                  val row = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER
+                      clipChildren = false
+                      setPadding(0, dp(12f), 0, dp(12f))
+                  }
+                  prevBtn = IconButton(this, Kind.PREV)
+                  playBtn = IconButton(this, Kind.PLAY)
+                  nextBtn = IconButton(this, Kind.NEXT)
+                  prevBtn.setOnClickListener { MediaHub.prev() }
+                  playBtn.setOnClickListener { MediaHub.toggle() }
+                  nextBtn.setOnClickListener { MediaHub.next() }
+                  row.addView(prevBtn, LinearLayout.LayoutParams(dp(64f), dp(64f)).apply { marginStart = dp(12f); marginEnd = dp(12f) })
+                  row.addView(playBtn, LinearLayout.LayoutParams(dp(88f), dp(88f)).apply { marginStart = dp(12f); marginEnd = dp(12f) })
+                  row.addView(nextBtn, LinearLayout.LayoutParams(dp(64f), dp(64f)).apply { marginStart = dp(12f); marginEnd = dp(12f) })
+                  playerPane.addView(row, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(18f) })
+
+                  hint = TextView(this).apply {
+                      textSize = 13f
+                      gravity = Gravity.CENTER
+                      setPadding(dp(28f), 0, dp(28f), 0)
+                      text = "Чтобы видеть музыку и показывать островок, нужны разрешения:"
+                  }
+                  playerPane.addView(hint, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(16f) })
+
+                  btnNotif = PillButton(this, "1. Доступ к уведомлениям") {
+                      startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                  }
+                  btnOverlay = PillButton(this, "2. Поверх других окон") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+                  playerPane.addView(btnNotif, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(10f) })
+                  playerPane.addView(btnOverlay, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(10f) })
+
+                  // --- редактор островка ---
+                  editorPane = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      clipChildren = false
+                      setPadding(dp(20f), dp(4f), dp(20f), 0)
+                      visibility = View.INVISIBLE
+                      alpha = 0f
+                  }
+                  panes.addView(editorPane, FrameLayout.LayoutParams(MATCH, MATCH))
+
+                  editTitle = TextView(this).apply {
+                      text = "Редактор островка"
+                      textSize = 20f
+                      setTypeface(typeface, android.graphics.Typeface.BOLD)
+                  }
+                  editorPane.addView(editTitle, LinearLayout.LayoutParams(WRAP, WRAP))
+
+                  editHint = TextView(this).apply {
+                      text = "Тяни кнопки и аватарку куда угодно. Тяни кружок в углу — меняется длина и ширина."
+                      textSize = 13f
+                  }
+                  editorPane.addView(editHint, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(4f) })
+
+                  stage = FrameLayout(this)
+                  stage.clipChildren = false
+                  stage.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+                      island?.let {
+                          it.maxWpx = (r - l) - dp(32f)
+                          it.maxHpx = (b - t) - dp(32f)
+                      }
+                  }
+                  editorPane.addView(stage, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+                  sizeLabel = TextView(this).apply {
+                      text = "Размер кнопок"
+                      textSize = 13f
+                  }
+                  editorPane.addView(sizeLabel, LinearLayout.LayoutParams(WRAP, WRAP))
+
+                  seek = SeekBar(this)
+                  seek.max = 100
+                  seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                          if (fromUser) island?.setScale(0.6f + p / 100f)
+                      }
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {
+                          island?.commit()
+                      }
+                  })
+                  editorPane.addView(seek, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(4f) })
+
+                  val btns = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER
+                      clipChildren = false
+                      setPadding(0, dp(12f), 0, dp(8f))
+                  }
+                  btnReset = PillButton(this, "Сбросить") {
+                      Prefs.cfg = IslandCfg()
+                      island?.reload()
+                      seek.progress = 40
+                  }
+                  btnDone = PillButton(this, "Готово") { setEditing(false) }
+                  btns.addView(btnReset, LinearLayout.LayoutParams(WRAP, WRAP).apply { marginEnd = dp(14f) })
+                  btns.addView(btnDone, LinearLayout.LayoutParams(WRAP, WRAP))
+                  editorPane.addView(btns, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  setContentView(root)
+              }
+
+              private fun onThemeChanged() {
+                  val t = Prefs.theme
+                  themeAnim.set(t, true)
+                  dot.setNext((t + 1) % 3, true)
+                  applyBars(t)
+              }
+
+              private fun applyBars(index: Int) {
+                  val light = Themes.list[index.coerceIn(0, Themes.list.size - 1)].light
+                  window.statusBarColor = android.graphics.Color.TRANSPARENT
+                  window.navigationBarColor = android.graphics.Color.TRANSPARENT
+                  var f = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                          View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                          View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                  if (light) {
+                      f = f or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                      if (Build.VERSION.SDK_INT >= 26) f = f or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                  }
+                  window.decorView.systemUiVisibility = f
+              }
+
+              private fun applyPalette() {
+                  val p = themeAnim.layer.palette()
+                  bg.invalidate()
+                  title.setTextColor(p.text)
+                  artist.setTextColor(p.text2)
+                  hint.setTextColor(p.text2)
+                  editTitle.setTextColor(p.text)
+                  editHint.setTextColor(p.text2)
+                  sizeLabel.setTextColor(p.text2)
+                  bigArt.setSurface(p.surface)
+                  bigArt.setNoteColor(p.icon)
+                  prevBtn.setColors(p.surface, p.icon)
+                  playBtn.setColors(p.surface, p.icon)
+                  nextBtn.setColors(p.surface, p.icon)
+                  editBtn.setColors(p.surface, p.icon)
+                  toggle.setColors(p.trackOff, p.trackOn)
+                  btnNotif.setColors(p.surface, p.icon)
+                  btnOverlay.setColors(p.surface, p.icon)
+                  btnReset.setColors(p.surface, p.icon)
+                  btnDone.setColors(p.surface, p.icon)
+                  seek.progressTintList = ColorStateList.valueOf(p.trackOn)
+                  seek.thumbTintList = ColorStateList.valueOf(p.trackOn)
+                  seek.progressBackgroundTintList = ColorStateList.valueOf(p.trackOff)
+              }
+
+              private fun crossfade(out: View, inn: View) {
+                  inn.animate().cancel()
+                  out.animate().cancel()
+                  inn.visibility = View.VISIBLE
+                  inn.animate().alpha(1f).setDuration(280).start()
+                  out.animate().alpha(0f).setDuration(220).withEndAction {
+                      out.visibility = View.INVISIBLE
+                  }.start()
+              }
+
+              private fun setEditing(on: Boolean) {
+                  if (on == editing) return
+                  editing = on
+                  if (on) {
+                      stage.removeAllViews()
+                      val iv = IslandView(this, true)
+                      iv.maxWpx = if (stage.width > 0) stage.width - dp(32f) else Int.MAX_VALUE
+                      iv.maxHpx = if (stage.height > 0) stage.height - dp(32f) else Int.MAX_VALUE
+                      stage.addView(
+                          iv,
+                          FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START).apply {
+                              leftMargin = dp(16f)
+                              topMargin = dp(16f)
+                          }
+                      )
+                      island = iv
+                      seek.progress = ((iv.cfg.scale - 0.6f) * 100f).toInt()
+                      crossfade(playerPane, editorPane)
+                      editBtn.setKind(Kind.CHECK)
+                  } else {
+                      island?.commit()
+                      crossfade(editorPane, playerPane)
+                      editBtn.setKind(Kind.EDIT)
+                  }
+              }
+
+              // ---------- состояние ----------
+
+              private fun hasNotifAccess(): Boolean =
+                  Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+                      ?.contains(packageName) == true
+
+              private fun render() {
+                  val notif = hasNotifAccess()
+                  val overlay = Settings.canDrawOverlays(this)
+                  btnNotif.visibility = if (notif) View.GONE else View.VISIBLE
+                  btnOverlay.visibility = if (overlay) View.GONE else View.VISIBLE
+                  hint.visibility = if (notif && overlay) View.GONE else View.VISIBLE
+
+                  title.setTextAnim(MediaHub.title ?: if (notif) "Ничего не играет" else "Нужен доступ")
+                  artist.setTextAnim(MediaHub.artist ?: if (notif) "Включи музыку в любом приложении" else "")
+                  bigArt.setArt(MediaHub.art, "${MediaHub.title}|${MediaHub.artist}")
+                  playBtn.setPlaying(MediaHub.isPlaying, true)
+              }
+          }
+          EOF_15
+          mkdir -p app/src/main/res/drawable-nodpi
+          base64 -d > app/src/main/res/drawable-nodpi/ic_fg.jpg <<'EOF_16'
+          /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAQDAwMDAgQDAwMEBAQFBgoGBgUFBgwICQcKDgwPDg4M
+          DQ0PERYTDxAVEQ0NExoTFRcYGRkZDxIbHRsYHRYYGRj/2wBDAQQEBAYFBgsGBgsYEA0QGBgYGBgY
+          GBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBj/wAARCAIAAgADASIA
+          AhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQA
+          AAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3
+          ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWm
+          p6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEA
+          AwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSEx
+          BhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElK
+          U1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3
+          uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD55jXm
+          rkS8VDGvNWl4FfUUon9R0IWJAcCo3alZsCq8klbSlZG85pIjlaqMh5qaSSqzHJrgqSuzyq87jR1q
+          aMc1EvWrMa1VJXMIK7LEYqcGoU6VJnivRhojvhohGPFVpDUztVWVqxqyMqsivKeagPWpHOTTMc15
+          k9WedN3YlSKtCpmplSqhTHGFxUFPoxgUhOBXSlZHQlZDHNV3PNSu1Qnk1y1WYVGTWdnPf30VpbIX
+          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
+          EOF_16
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FloatPlayer-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
